@@ -1,0 +1,59 @@
+# HBase 2.5.16 Shell / JRuby
+require 'securerandom'
+
+name = "review_model_#{SecureRandom.hex(8)}"
+t = create name, {NAME => 'order', VERSIONS => 3}, {NAME => 'session', TTL => 3600, MIN_VERSIONS => 0}
+begin
+  check = lambda do |label, expected, actual|
+    raise "#{label}: expected #{expected.inspect}, got #{actual.inspect}" unless actual == expected
+    puts "PASS #{label}: #{actual.inspect}"
+  end
+
+  # The block receives each version separately, including repeated qualifiers.
+  # Values here are short ASCII strings. Drop only the timestamp display prefix.
+  cells = lambda do |row, options = {}|
+    result = []
+    t._get_internal(row, options) do |column, rendered|
+      result << [column, rendered.split(', value=', 2).fetch(1)]
+    end
+    result
+  end
+
+  describe name
+  t.put 'o7', 'order:state', 'new',    1000
+  t.put 'o7', 'order:state', 'paid',   2000
+  t.put 'o7', 'order:state', 'packed', 3000
+  t.put 'o7', 'order:buyer', 'u17'
+  t.put 'o8', 'order:note', ''
+
+  check.call('sparse row and latest value', [['order:buyer', 'u17'], ['order:state', 'packed']], cells.call('o7'))
+  check.call('empty value exists', [['order:note', '']], cells.call('o8', {COLUMN => 'order:note'}))
+  check.call('missing qualifier', [], cells.call('o8', {COLUMN => 'order:buyer'}))
+
+  history = {COLUMN => 'order:state', VERSIONS => 10}
+  states = lambda { |row, options| cells.call(row, options).map(&:last) }
+  check.call('version order', %w[packed paid new], states.call('o7', history))
+  check.call('time range [1000,3000)', %w[paid new], states.call('o7', history.merge(TIMERANGE => [1000, 3000])))
+  check.call('exact version', ['paid'], states.call('o7', history.merge(TIMESTAMP => 2000)))
+
+  [1, 2, 3, 4].each { |n| t.put 'cap', 'order:state', "v#{n}", n * 1000 }
+  check.call('family version cap', %w[v4 v3 v2], states.call('cap', history))
+
+  t.delete 'o7', 'order:state', 2000
+  check.call('single version delete', %w[packed new], states.call('o7', history))
+  t.deleteall 'o7', 'order:state', 2500
+  check.call('delete versions through 2500', ['packed'], states.call('o7', history))
+  t.deleteall 'o7'
+  check.call('row delete', [], cells.call('o7'))
+
+  now_ms = java.lang.System.currentTimeMillis
+  t.put 'ttl', 'session:old', 'expired', now_ms - 7_200_000
+  t.put 'ttl', 'session:fresh', 'visible', now_ms
+  t.put 'ttl', 'order:state', 'kept', now_ms - 7_200_000
+  check.call('family TTL at read time', [['order:state', 'kept'], ['session:fresh', 'visible']], cells.call('ttl'))
+ensure
+  t.close
+  disable name
+  drop name
+end
+puts 'PASS 01-model'

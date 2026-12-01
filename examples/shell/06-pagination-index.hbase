@@ -1,0 +1,88 @@
+# Run on HBase 2.5.16 using bin/hbase shell -n.
+suffix = java.util.UUID.randomUUID.to_s.delete('-')
+orders_name = "review_pages_#{suffix}"
+index_name = "review_order_index_#{suffix}"
+puts "Orders: #{orders_name} | index: #{index_name}"
+
+orders = create orders_name, 'd'
+begin
+  index = create index_name, {NAME => 'i', VERSIONS => 3}
+  family = 'd'.to_java_bytes
+  id_column = 'order_id'.to_java_bytes
+  index_family = 'i'.to_java_bytes
+  key_column = 'order_key'.to_java_bytes
+  get_class = org.apache.hadoop.hbase.client.Get
+  scan_class = org.apache.hadoop.hbase.client.Scan
+  timestamp = 1_700_000_000_000
+  prefix = 'u07|20250301|'
+  upper = 'u07|20250302|'
+
+  check = lambda do |label, expected, actual|
+    raise "#{label}: expected #{expected.inspect}, got #{actual.inspect}" unless expected == actual
+    puts "PASS #{label}: #{actual.inspect}"
+  end
+  save_index = lambda { |order_id, key| index.put order_id, 'i:order_key', key, timestamp }
+  [['010', 'ord-57'], ['030', 'ord-23'], ['050', 'ord-91']].each do |sequence, order_id|
+    key = prefix + sequence
+    orders.put key, 'd:order_id', order_id, timestamp
+    save_index.call(order_id, key)
+  end
+  # A record on the next day falls beyond the exclusive upper bound.
+  orders.put upper + '001', 'd:order_id', 'ord-99', timestamp
+  save_index.call('ord-99', upper + '001')
+
+  page = lambda do |cursor|
+    query = scan_class.new
+    query.withStartRow((cursor || prefix).to_java_bytes, cursor.nil?)
+    query.withStopRow(upper.to_java_bytes, false)
+    query.addColumn(family, id_column).setLimit(2)
+    scanner = orders.table.getScanner(query)
+    begin
+      rows = []
+      scanner.iterator.each { |row| rows << String.from_java_bytes(row.getRow) }
+      rows
+    ensure
+      scanner.close
+    end
+  end
+  first = page.call(nil)
+  check.call('page 1', [prefix + '010', prefix + '030'], first)
+  orders.put prefix + '020', 'd:order_id', 'ord-35', timestamp
+  save_index.call('ord-35', prefix + '020')
+  # Represent an interrupted two-table write by omitting just this index Put.
+  missing_key = prefix + '040'
+  orders.put missing_key, 'd:order_id', 'ord-84', timestamp
+  second = page.call(first.last)
+  check.call('page 2', [missing_key, prefix + '050'], second)
+  check.call('end of day', [], page.call(second.last))
+  check.call('fresh page 1', [prefix + '010', prefix + '020'], page.call(nil))
+
+  lookup = lambda do |order_id|
+    ref = index.table.get(get_class.new(order_id.to_java_bytes).addColumn(index_family, key_column))
+    key = ref.getValue(index_family, key_column)
+    next nil unless key
+    detail = orders.table.get(get_class.new(key).addColumn(family, id_column))
+    id = detail.getValue(family, id_column)
+    [String.from_java_bytes(key), id && String.from_java_bytes(id)]
+  end
+  check.call('two Get lookup', [prefix + '030', 'ord-23'], lookup.call('ord-23'))
+  check.call('missing index', nil, lookup.call('ord-84'))
+  detail = orders.table.get(get_class.new(missing_key.to_java_bytes).addColumn(family, id_column))
+  recovered_id = String.from_java_bytes(detail.getValue(family, id_column))
+  check.call('base row exists', 'ord-84', recovered_id)
+  2.times { save_index.call(recovered_id, missing_key) }
+  check.call('repaired lookup', [missing_key, recovered_id], lookup.call(recovered_id))
+  history = get_class.new(recovered_id.to_java_bytes).addColumn(index_family, key_column).readVersions(3)
+  check.call('index versions after two repairs', 1, index.table.get(history).size)
+ensure
+  if index
+    index.close
+    disable index_name
+    drop index_name
+  end
+  orders.close
+  disable orders_name
+  drop orders_name
+end
+puts 'PASS 06-pagination-index'
+exit

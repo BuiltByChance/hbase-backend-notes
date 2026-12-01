@@ -1,0 +1,68 @@
+# Run with the HBase 2.5.16 shell in non-interactive mode.
+name = "review_storage_#{java.util.UUID.randomUUID.to_s.delete('-')}"
+puts "Experiment table: #{name}"
+table_ref = create name, {NAME => 'd', VERSIONS => 1, BLOCKCACHE => true}, {SPLITS => ['m', 't']}
+bytes = org.apache.hadoop.hbase.util.Bytes
+
+begin
+  status 'simple'
+  list_regions name, {}, ['SERVER_NAME', 'START_KEY', 'END_KEY']
+  scan 'hbase:meta', {ROWPREFIXFILTER => "#{name},", COLUMNS => ['info:server']}
+  raise 'Unexpected split keys' unless get_splits(name).sort == ['m', 't']
+
+  # A split key is the first key in the region on its right.
+  locations = ['l', 'm', 's', 't'].map { |row| locate_region(name, row) }
+  starts = locations.map { |location| bytes.toStringBinary(location.getRegion.getStartKey) }
+  raise "Unexpected region boundaries: #{starts.inspect}" unless starts == ['', 'm', 'm', 't']
+
+  region = locations[1].getRegion
+  connection = org.apache.hadoop.hbase.client.ConnectionFactory.createConnection(table_ref.table.getConfiguration)
+  admin_api = connection.getAdmin
+  sample = lambda do |stage|
+    metrics = admin_api.getRegionMetrics(locations[1].getServerName, table_ref.table.getName)
+    current = metrics.find { |m| bytes.equals(m.getRegionName, region.getRegionName) }
+    raise 'Target region missing from metrics' if current.nil?
+    puts "#{stage} memstore=#{current.getMemStoreSize} storefiles=#{current.getStoreFileCount} writes=#{current.getWriteRequestCount}"
+    current
+  end
+  sample.call('empty')
+  mutation = org.apache.hadoop.hbase.client.Put.new('m'.to_java_bytes)
+  mutation.addColumn('d'.to_java_bytes, 'state'.to_java_bytes, 1000, 'new'.to_java_bytes)
+  mutation.setDurability(org.apache.hadoop.hbase.client.Durability::SYNC_WAL)
+  table_ref.table.put(mutation)
+  get name, 'm', 'd:state'
+  sample.call('after SYNC_WAL put')
+  flush name
+  first = sample.call('after first flush')
+  raise 'No StoreFile after flush' unless first.getStoreFileCount >= 1
+
+  put name, 'm', 'd:state', 'paid', 2000
+  flush name
+  before_compaction = sample.call('after second flush')
+  scan name, {COLUMNS => ['d:state'], CACHE_BLOCKS => false}
+  scan name, {COLUMNS => ['d:state'], CACHE_BLOCKS => true}
+  clear_block_cache name
+  major_compact name
+  compaction_state name
+  after_compaction = sample.call('after compaction request')
+  if before_compaction.getStoreFileCount > 1
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 60
+    while after_compaction.getStoreFileCount > 1
+      raise 'StoreFiles did not merge within 60 seconds' if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+      sleep 1
+      after_compaction = sample.call('waiting for a single StoreFile')
+    end
+  end
+
+  result = table_ref.table.get(org.apache.hadoop.hbase.client.Get.new('m'.to_java_bytes))
+  value = result.getValue('d'.to_java_bytes, 'state'.to_java_bytes)
+  raise 'Latest state must be paid' unless bytes.toString(value) == 'paid'
+ensure
+  admin_api.close if admin_api
+  connection.close if connection
+  table_ref.close
+  disable name
+  drop name
+end
+puts 'PASS 04-storage'
+exit

@@ -1,0 +1,54 @@
+# Run with the HBase 2.5.16 shell in non-interactive mode.
+run_id = java.util.UUID.randomUUID.to_s.delete('-')
+source_name = "review_ops_#{run_id}"
+copy_name = "review_ops_clone_#{run_id}"
+snap = "review_ops_snap_#{run_id}"
+puts "Source: #{source_name} | clone: #{copy_name} | snapshot: #{snap}"
+source = create source_name, 'd', {SPLITS => ['m']}
+owned_snapshot = false
+owned_clone = false
+begin
+  put source_name, 'a1', 'd:state', 'new', 1000
+  put source_name, 'z1', 'd:state', 'new', 1000
+  snapshot source_name, snap
+  owned_snapshot = true
+  raise 'Snapshot missing' unless list_snapshots("^#{snap}$").include?(snap)
+
+  put source_name, 'a1', 'd:state', 'paid', 2000
+  clone_snapshot snap, copy_name
+  owned_clone = true
+  copy = get_table copy_name
+  assert_state = lambda do |ref, expected|
+    result = ref.table.get(org.apache.hadoop.hbase.client.Get.new('a1'.to_java_bytes))
+    value = result.getValue('d'.to_java_bytes, 'state'.to_java_bytes)
+    actual = value && String.from_java_bytes(value)
+    raise "Expected #{expected}, got #{actual.inspect} in #{ref.name}" unless actual == expected
+    puts "#{ref.name} a1 = #{actual}"
+  end
+  assert_state.call(source, 'paid')
+  assert_state.call(copy, 'new')
+  put copy_name, 'a1', 'd:state', 'rechecked', 3000
+  assert_state.call(copy, 'rechecked')
+  assert_state.call(source, 'paid')
+
+  status 'simple'
+  list_regions source_name, {}, ['SERVER_NAME', 'START_KEY', 'END_KEY', 'REQ']
+  scan_options = {COLUMNS => ['d:state'], FILTER => "ValueFilter(=, 'binary:paid')",
+                  METRICS => ['REGIONS_SCANNED', 'ROWS_SCANNED', 'ROWS_FILTERED', 'RPC_CALLS']}
+  puts 'Full table: find paid orders across both regions'
+  scan source_name, scan_options.dup
+  puts 'Range [a,b): find paid orders in tenant a'
+  scan source_name, scan_options.merge(STARTROW => 'a', STOPROW => 'b')
+ensure
+  if owned_clone
+    copy.close if copy
+    disable copy_name
+    drop copy_name
+  end
+  delete_snapshot snap if owned_snapshot
+  source.close
+  disable source_name
+  drop source_name
+end
+puts 'PASS 05-operations'
+exit

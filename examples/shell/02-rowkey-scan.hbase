@@ -1,0 +1,62 @@
+# HBase 2.5.16 Shell / JRuby
+require 'securerandom'
+
+name = "review_keys_#{SecureRandom.hex(8)}"
+t = create name, 'd', SPLITS => ['1|']
+begin
+  check = lambda do |label, expected, actual|
+    raise "#{label}: expected #{expected.inspect}, got #{actual.inspect}" unless actual == expected
+    puts "PASS #{label}: #{actual.inspect}"
+  end
+  # 2.5.16 Shell returns an insertion-ordered Hash from _scan_internal.
+  # These scans use the default single version per qualifier.
+  rows = lambda { |options| t._scan_internal(options).keys }
+
+  %w[2 10].each { |n| t.put "txt|#{n}", 'd:id', n }
+  check.call('byte order', %w[txt|10 txt|2], rows.call({ROWPREFIXFILTER => 'txt|'}))
+
+  orders = [
+    ['u07|20250301|002', 'paid', '90'],
+    ['u07|20250301|010', 'open', '50'],
+    ['u07|20250302|003', nil,    '80'],
+    ['u07|20250303|004', 'paid', '40'],
+    ['u08|20250301|001', 'paid', '20']
+  ]
+  orders.each do |key, state, amount|
+    t.put key, 'd:amount', amount
+    t.put key, 'd:state', state if state
+  end
+
+  bounds = {STARTROW => 'u07|20250301|', STOPROW => 'u07|20250303|'}
+  first_three = %w[u07|20250301|002 u07|20250301|010 u07|20250302|003]
+  check.call('two-day range', first_three, rows.call(bounds))
+  check.call('exclusive existing stop key', first_three.take(1), rows.call({STARTROW => first_three[0], STOPROW => first_three[1]}))
+  prefix = {ROWPREFIXFILTER => 'u07|'}
+  check.call('user prefix', first_three + ['u07|20250303|004'], rows.call(prefix))
+
+  projected = t._scan_internal(bounds.merge(COLUMNS => ['d:amount']))
+  check.call('projected columns', [['d:amount']] * 3, projected.values.map(&:keys))
+
+  search = bounds.merge(COLUMNS => ['d:state', 'd:amount'])
+  strict = "SingleColumnValueFilter('d','state',=,'binary:paid',true,true)"
+  default_missing = "SingleColumnValueFilter('d','state',=,'binary:paid')"
+  check.call('paid, require state', first_three.take(1), rows.call(search.merge(FILTER => strict)))
+  check.call('missing state passes by default', [first_three[0], first_three[2]], rows.call(search.merge(FILTER => default_missing)))
+
+  # The same four IDs from one user/day, redistributed by event ID.
+  (1..4).each do |id|
+    key = format('%d|u09|20250301|%03d', id % 2, id)
+    t.put key, 'd:id', id.to_s
+  end
+  list_regions name, {}, ['START_KEY', 'END_KEY']
+  check.call('region split key', ['1|'], t.get_splits)
+  bucket_rows = [0, 1].map { |bucket| rows.call({ROWPREFIXFILTER => "#{bucket}|u09|20250301|"}) }
+  check.call('two bucket scans', [%w[0|u09|20250301|002 0|u09|20250301|004], %w[1|u09|20250301|001 1|u09|20250301|003]], bucket_rows)
+  merged = bucket_rows.flatten.map { |row| row.split('|').last }.sort
+  check.call('client merge', %w[001 002 003 004], merged)
+ensure
+  t.close
+  disable name
+  drop name
+end
+puts 'PASS 02-rowkey-scan'
